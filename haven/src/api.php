@@ -109,6 +109,68 @@ function haven_handle_api(): void {
         ]]);
     }
 
+    if ($action === 'users') {
+        if (($user['role'] ?? 'user') !== 'admin') haven_json(['ok' => false, 'error' => 'Administrator access is required.'], 403);
+        $st = $pdo->query('SELECT id, email, username, display_name, role, is_active, created_at, last_login_at FROM users ORDER BY display_name, username');
+        haven_json(['ok' => true, 'items' => $st->fetchAll(PDO::FETCH_ASSOC)]);
+    }
+
+    if ($action === 'create-user') {
+        if (($user['role'] ?? 'user') !== 'admin') haven_json(['ok' => false, 'error' => 'Administrator access is required.'], 403);
+        $email = strtolower(trim((string)($input['email'] ?? '')));
+        $username = trim((string)($input['username'] ?? ''));
+        $displayName = trim((string)($input['displayName'] ?? ''));
+        $password = (string)($input['password'] ?? '');
+        $role = (string)($input['role'] ?? 'user');
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190) haven_json(['ok' => false, 'error' => 'Enter a valid email address.'], 400);
+        if ($username === '' || strlen($username) > 80) haven_json(['ok' => false, 'error' => 'Username is required and must be 80 characters or fewer.'], 400);
+        if ($displayName === '' || strlen($displayName) > 120) haven_json(['ok' => false, 'error' => 'Name is required and must be 120 characters or fewer.'], 400);
+        if (strlen($password) < 12) haven_json(['ok' => false, 'error' => 'New user passwords must be at least 12 characters.'], 400);
+        if (!in_array($role, ['admin', 'user'], true)) haven_json(['ok' => false, 'error' => 'Choose a valid role.'], 400);
+        $check = $pdo->prepare('SELECT 1 FROM users WHERE email=? OR username=? LIMIT 1');
+        $check->execute([$email, $username]);
+        if ($check->fetchColumn()) haven_json(['ok' => false, 'error' => 'That email or username is already in use.'], 409);
+        try {
+            haven_create_user(['email' => $email, 'username' => $username, 'displayName' => $displayName, 'password' => $password], $role);
+        } catch (PDOException $error) {
+            if ((string)$error->getCode() === '23000' || str_contains(strtolower($error->getMessage()), 'unique')) {
+                haven_json(['ok' => false, 'error' => 'That email or username is already in use.'], 409);
+            }
+            throw $error;
+        }
+        haven_json(['ok' => true]);
+    }
+
+    if ($action === 'update-profile') {
+        $email = strtolower(trim((string)($input['email'] ?? '')));
+        $username = trim((string)($input['username'] ?? ''));
+        $displayName = trim((string)($input['displayName'] ?? ''));
+        if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190) haven_json(['ok' => false, 'error' => 'Enter a valid email address.'], 400);
+        if ($username === '' || strlen($username) > 80) haven_json(['ok' => false, 'error' => 'Username is required and must be 80 characters or fewer.'], 400);
+        if ($displayName === '' || strlen($displayName) > 120) haven_json(['ok' => false, 'error' => 'Name is required and must be 120 characters or fewer.'], 400);
+        $check = $pdo->prepare('SELECT 1 FROM users WHERE (email=? OR username=?) AND id<>? LIMIT 1');
+        $check->execute([$email, $username, $owner]);
+        if ($check->fetchColumn()) haven_json(['ok' => false, 'error' => 'That email or username is already in use.'], 409);
+        $st = $pdo->prepare('SELECT password_hash FROM users WHERE id=?');
+        $st->execute([$owner]);
+        $account = $st->fetch(PDO::FETCH_ASSOC);
+        if (!$account) haven_json(['ok' => false, 'error' => 'User account was not found.'], 404);
+        $newPassword = (string)($input['newPassword'] ?? '');
+        if ($newPassword !== '') {
+            if (!password_verify((string)($input['currentPassword'] ?? ''), $account['password_hash'])) haven_json(['ok' => false, 'error' => 'Current password is incorrect.'], 401);
+            if (strlen($newPassword) < 12) haven_json(['ok' => false, 'error' => 'New passwords must be at least 12 characters.'], 400);
+        }
+        $pdo->prepare('UPDATE users SET email=?, username=?, display_name=? WHERE id=?')->execute([$email, $username, $displayName, $owner]);
+        if ($newPassword !== '') {
+            $salt = random_bytes(16);
+            $kek = hash_pbkdf2('sha256', $newPassword, $salt, 120000, 32, true);
+            $pdo->prepare('UPDATE users SET password_hash=?, kek_salt=?, wrapped_dek=? WHERE id=?')->execute([
+                password_hash($newPassword, PASSWORD_DEFAULT), base64_encode($salt), haven_encrypt(base64_encode($dek), $kek), $owner,
+            ]);
+        }
+        haven_json(['ok' => true, 'user' => ['id' => $owner, 'email' => $email, 'username' => $username, 'displayName' => $displayName, 'role' => $user['role'], 'theme' => $user['theme']]]);
+    }
+
     if ($action === 'reauth') {
         $st = $pdo->prepare('SELECT password_hash FROM users WHERE id=?');
         $st->execute([$owner]);
@@ -268,14 +330,15 @@ function haven_handle_api(): void {
         if ($op === 'update') {
             $row = haven_owner_row($pdo, 'journal_entries', $id, $owner);
             if (!$row) haven_json(['ok' => false, 'error' => 'Not found'], 404);
-            $pdo->prepare('UPDATE journal_entries SET title=?, entry_at=?, category=?, body_enc=?, private_notes_enc=?, mood=?, tags=?, updated_at=? WHERE id=? AND owner_id=?')
+            $pdo->prepare('UPDATE journal_entries SET title=?, entry_at=?, category=?, contact_id=?, body_enc=?, private_notes_enc=?, mood=?, tags=?, updated_at=? WHERE id=? AND owner_id=?')
                 ->execute([
                     $data['title'] ?? $row['title'],
                     $data['entry_at'] ?? $row['entry_at'],
                     $data['category'] ?? $row['category'],
+                    $data['contact_id'] ?? $row['contact_id'],
                     array_key_exists('body', $data) ? $enc($data['body']) : $row['body_enc'],
                     array_key_exists('private_notes', $data) ? $enc($data['private_notes']) : $row['private_notes_enc'],
-                    $data['mood'] ?? $row['mood'],
+                    array_key_exists('mood', $data) ? ($data['mood'] === '' ? null : (int)$data['mood']) : $row['mood'],
                     json_encode($data['tags'] ?? json_decode($row['tags'] ?: '[]', true)),
                     haven_now(), $id, $owner,
                 ]);
@@ -293,7 +356,7 @@ function haven_handle_api(): void {
             $st->execute([$owner]);
             $items = [];
             foreach ($st->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                $items[] = $row + [
+                $items[] = array_replace($row, [
                     'description' => $dec($row['description_enc']),
                     'notes' => $dec($row['notes_enc']),
                     'location' => $dec($row['location_enc']),
@@ -301,7 +364,7 @@ function haven_handle_api(): void {
                     'optional_details' => json_decode($dec($row['optional_details_enc']) ?: '{}', true),
                     'contact_ids' => json_decode($row['contact_ids'] ?: '[]', true),
                     'tags' => json_decode($row['tags'] ?: '[]', true),
-                ];
+                ]);
             }
             haven_json(['ok' => true, 'items' => $items]);
         }
@@ -324,14 +387,14 @@ function haven_handle_api(): void {
                     array_key_exists('location', $data) ? $enc($data['location']) : $row['location_enc'],
                     array_key_exists('description', $data) ? $enc($data['description']) : $row['description_enc'],
                     array_key_exists('notes', $data) ? $enc($data['notes']) : $row['notes_enc'],
-                    $data['rating_overall'] ?? $row['rating_overall'],
-                    $data['rating_enjoyment'] ?? $row['rating_enjoyment'],
-                    $data['rating_emotional'] ?? $row['rating_emotional'],
-                    $data['rating_communication'] ?? $row['rating_communication'],
-                    $data['rating_comfort'] ?? $row['rating_comfort'],
-                    $data['rating_trust'] ?? $row['rating_trust'],
-                    $data['rating_satisfaction'] ?? $row['rating_satisfaction'],
-                    $data['rating_after_feelings'] ?? $row['rating_after_feelings'],
+                    array_key_exists('rating_overall', $data) ? ($data['rating_overall'] === null ? null : (int)$data['rating_overall']) : $row['rating_overall'],
+                    array_key_exists('rating_enjoyment', $data) ? ($data['rating_enjoyment'] === null ? null : (int)$data['rating_enjoyment']) : $row['rating_enjoyment'],
+                    array_key_exists('rating_emotional', $data) ? ($data['rating_emotional'] === null ? null : (int)$data['rating_emotional']) : $row['rating_emotional'],
+                    array_key_exists('rating_communication', $data) ? ($data['rating_communication'] === null ? null : (int)$data['rating_communication']) : $row['rating_communication'],
+                    array_key_exists('rating_comfort', $data) ? ($data['rating_comfort'] === null ? null : (int)$data['rating_comfort']) : $row['rating_comfort'],
+                    array_key_exists('rating_trust', $data) ? ($data['rating_trust'] === null ? null : (int)$data['rating_trust']) : $row['rating_trust'],
+                    array_key_exists('rating_satisfaction', $data) ? ($data['rating_satisfaction'] === null ? null : (int)$data['rating_satisfaction']) : $row['rating_satisfaction'],
+                    array_key_exists('rating_after_feelings', $data) ? ($data['rating_after_feelings'] === null ? null : (int)$data['rating_after_feelings']) : $row['rating_after_feelings'],
                     array_key_exists('questionnaire', $data) ? $enc(json_encode($data['questionnaire'])) : $row['questionnaire_enc'],
                     array_key_exists('optional_details', $data) ? $enc(json_encode($data['optional_details'])) : $row['optional_details_enc'],
                     json_encode($data['contact_ids'] ?? json_decode($row['contact_ids'] ?: '[]', true)),
